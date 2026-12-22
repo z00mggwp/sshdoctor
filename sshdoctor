@@ -1,0 +1,255 @@
+#!/bin/sh
+# Tells why a server refuses your SSH key. Run it on the server, as root. It changes nothing.
+# https://github.com/z00mggwp/sshdoctor - MIT license
+set -u
+VERSION=0.1.0
+
+usage() {
+    cat << 'END'
+Tells why a server refuses an SSH key ("Permission denied (publickey)"). Run it on the server.
+
+Usage: sudo sshdoctor USER [--key KEY] [--config FILE] [--from ADDRESS]
+
+  --key KEY        a public key, or a file with one: is it allowed to log in?
+  --config FILE    the settings of sshd, when they are not in the usual place
+  --from ADDRESS   the address you connect from, for "Match Address" in the settings
+
+Exit code: 0 no problem found, 1 at least one problem, 2 it could not check.
+It changes nothing. It prints commands that you can run.
+END
+}
+
+die() { echo "sshdoctor: $*" >&2; exit 2; }
+user='' key='' config='' from=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h | --help) usage; exit 0 ;;
+        --version) echo "$VERSION"; exit 0 ;;
+        --key | --config | --from)
+            [ $# -ge 2 ] || die "$1 needs a value"
+            case $1 in --key) key=$2 ;; --config) config=$2 ;; --from) from=$2 ;; esac
+            shift ;;
+        -*) die "unknown option $1. See sshdoctor --help" ;;
+        *) [ -z "$user" ] || die 'give one user'; user=$1 ;;
+    esac
+    shift
+done
+[ -n "$user" ] || { usage >&2; exit 2; }
+[ "$(id -u)" = 0 ] || die 'run it as root (sudo), because it has to read the files of another user'
+
+# The key itself, without its options and its comment
+wanted=''
+if [ -n "$key" ]; then
+    [ ! -f "$key" ] || key=$(cat "$key")
+    case $key in *'PRIVATE KEY'*) die 'this is a private key. Give the public one, which ends with .pub' ;; esac
+    wanted=$(echo "$key" | grep -oE 'AAAA[A-Za-z0-9+/=]+' | head -n 1)
+    [ -n "$wanted" ] || die '--key: this is not a public key'
+fi
+
+problems=0
+ok() { echo "ok       $*"; }
+problem() { echo "PROBLEM  $1"; shift; for line in "$@"; do echo "         $line"; done; problems=$((problems + 1)); }
+note() { echo "note     $1"; shift; for line in "$@"; do echo "         $line"; done; }
+# Puts a word in quotes when it needs them, for commands that people copy
+quoted() { case $1 in *[!A-Za-z0-9_./@%+:-]* | '') printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")" ;; *) printf %s "$1" ;; esac; }
+
+# ---------------------------------------------------------------- the user
+entry=$(getent passwd "$user" 2> /dev/null || grep "^$user:" /etc/passwd) || die "there is no user \"$user\" on this computer"
+uid=$(echo "$entry" | cut -d : -f 3)
+gid=$(echo "$entry" | cut -d : -f 4)
+home=$(echo "$entry" | cut -d : -f 6)
+shell=$(echo "$entry" | cut -d : -f 7)
+if [ ! -x "${shell:-/bin/sh}" ]; then
+    problem "the shell of $user does not exist: $shell" "sshd refuses the user because of that. Fix: usermod -s /bin/sh $user"
+fi
+case $shell in */nologin | */false) note "the shell of $user is $shell" 'The key can be right, and the connection still ends at once.' ;; esac
+
+shadow=$(getent shadow "$user" 2> /dev/null || grep "^$user:" /etc/shadow 2> /dev/null || true)
+expires=$(echo "$shadow" | cut -d : -f 8)
+today=$(($(date +%s) / 86400))
+if [ -n "$expires" ] && [ "$expires" -le "$today" ]; then
+    problem "the account $user has expired" "Fix: chage -E -1 $user"
+fi
+
+# ---------------------------------------------------------------- the settings of sshd
+sshd=$(command -v sshd || true)
+for f in /usr/sbin/sshd /usr/local/sbin/sshd; do [ -n "$sshd" ] || [ ! -x "$f" ] || sshd=$f; done
+[ -n "$sshd" ] || die 'there is no sshd here. Run this on the computer you want to log in to'
+set -- -T -C "user=$user" -C "host=${from:-localhost}" -C "addr=${from:-127.0.0.1}"
+[ -z "$config" ] || set -- -f "$config" "$@"
+# sshd starts only with this folder, and systemd makes it when the service starts
+[ -d /run/sshd ] || [ ! -d /run ] || made=$(mkdir /run/sshd 2> /dev/null && echo yes)
+settings=$("$sshd" "$@" 2>&1) || {
+    [ -z "${made:-}" ] || rmdir /run/sshd
+    problem 'sshd does not accept its own settings, so it does not start with them' "$settings"
+    exit 1
+}
+[ -z "${made:-}" ] || rmdir /run/sshd
+# Newer versions write PubkeyAuthentication, older ones pubkeyauthentication
+get() { echo "$settings" | awk -v name="$1" 'tolower($1) == name { sub(/^[^ ]+ /, ""); print }'; }
+
+[ "$(get pubkeyauthentication)" = yes ] && ok 'sshd accepts keys' ||
+    problem 'keys are turned off' 'Fix: PubkeyAuthentication yes in the settings of sshd, then restart it.'
+
+if [ "$uid" = 0 ]; then
+    case $(get permitrootlogin) in
+        no) problem 'root may not log in with SSH' 'Better: log in as another user and use sudo.' 'Or: PermitRootLogin prohibit-password, which allows keys only.' ;;
+        forced-commands-only) problem 'root may only run fixed commands with a key' 'See PermitRootLogin in the settings.' ;;
+    esac
+fi
+
+methods=$(get authenticationmethods)
+case $methods in
+    '' | any | *publickey*) case $methods in *,*) note "a key alone is not enough here: AuthenticationMethods $methods" ;; esac ;;
+    *) problem "sshd wants something else than a key: AuthenticationMethods $methods" ;;
+esac
+
+groups=$(id -Gn "$user")
+# Does one of the names match one of the patterns? USER@HOST counts by its user, because the host is not known.
+matches() {
+    names=$1
+    hit=1
+    set -f
+    for pattern in $2; do
+        not=''
+        case $pattern in !*) not=yes; pattern=${pattern#!} ;; esac
+        for name in $names; do
+            # shellcheck disable=SC2254 # it has to be a pattern
+            case $name in ${pattern%%@*}) if [ -n "$not" ]; then set +f; return 1; fi; hit=0 ;; esac
+        done
+    done
+    set +f
+    return $hit
+}
+# sshd prints one line for each name
+list=$(get denyusers | tr '\n' ' ')
+[ -z "$list" ] || ! matches "$user" "$list" || problem "$user is in DenyUsers: $list"
+list=$(get allowusers | tr '\n' ' ')
+[ -z "$list" ] || matches "$user" "$list" || problem "only these users may log in, and $user is not one of them: $list" "Fix: add $user to AllowUsers, then restart sshd."
+list=$(get denygroups | tr '\n' ' ')
+[ -z "$list" ] || ! matches "$groups" "$list" || problem "a group of $user is in DenyGroups: $list" "Groups of $user: $groups"
+list=$(get allowgroups | tr '\n' ' ')
+[ -z "$list" ] || matches "$groups" "$list" || problem "only these groups may log in: $list" "Groups of $user: $groups" "Fix: usermod -aG GROUP $user"
+
+# ---------------------------------------------------------------- files and rights
+strict=$(get strictmodes)
+owner() { stat -c %u "$1"; }
+# Others must not be able to change this file or folder. One look is enough for each.
+seen=' '
+safe() {
+    case $seen in *" $1 "*) return ;; esac
+    seen="$seen$1 "
+    [ "$strict" = yes ] || return
+    what=$(quoted "$1")
+    o=$(owner "$1")
+    if [ "$o" != "$uid" ] && [ "$o" != 0 ]; then
+        problem "$1 belongs to $(stat -c %U "$1"), not to $user" "Fix: chown $uid:$gid $what"
+    fi
+    mode=$(stat -c %A "$1")
+    # Debian and Ubuntu trust the group that has the name of the user and nobody else in it
+    if [ -f /etc/debian_version ] && [ "$(stat -c %G "$1")" = "$user" ]; then
+        members=$(getent group "$user" | cut -d : -f 4)
+        if [ -z "$members" ] || [ "$members" = "$user" ]; then mode=$(echo "$mode" | sed 's/^\(.....\)w/\1-/'); fi
+    fi
+    case $mode in
+        ?????w???? | ????????w?) problem "others can write to $1 ($(stat -c %a "$1")), so sshd does not trust it" "Fix: chmod go-w $what" ;;
+    esac
+}
+
+total=0 found=''
+accepted=",$(get pubkeyacceptedalgorithms),$(get pubkeyacceptedkeytypes),"
+check_file() {
+    file=$1
+    if [ ! -e "$file" ]; then missing="$missing $file"; return; fi
+    if [ -d "$file" ]; then problem "$file is a folder, it must be a file"; return; fi
+    # sshd looks at the file and at every folder up to the home folder
+    safe "$file"
+    dir=$(dirname "$file")
+    while :; do
+        safe "$dir"
+        [ "$dir" != "$home" ] && [ "$dir" != / ] || break
+        dir=$(dirname "$dir")
+    done
+    if [ "$uid" != 0 ] && command -v su > /dev/null && ! su -s /bin/sh "$user" -c "cat $(quoted "$file") > /dev/null" 2> /dev/null; then
+        problem "$user cannot read $file" "Fix: chown $uid:$gid $(quoted "$file") && chmod 600 $(quoted "$file")"
+    fi
+    if grep -q 'PRIVATE KEY' "$file"; then
+        problem "$file has a private key in it" 'It belongs on your own computer. Everybody who could read this file has it now: make a new key.'
+    fi
+    if grep -q -e '---- BEGIN SSH2 PUBLIC KEY' "$file"; then
+        problem "$file has a key in the format of PuTTY" 'Fix: in PuTTYgen, copy the text in "Public key for pasting into OpenSSH authorized_keys file".'
+    fi
+    number=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        number=$((number + 1))
+        line=$(printf %s "$line" | tr -d '\r')
+        case $line in '' | '#'* | *' KEY---'* | ----*) continue ;; esac
+        blob=$(printf %s "$line" | grep -oE '(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ +AAAA[A-Za-z0-9+/=]+' | head -n 1)
+        if [ -z "$blob" ]; then
+            problem "$file, line $number is not a key" 'A key is one long line. Was it cut into several lines while copying?'
+            continue
+        fi
+        if ! printf '%s\n' "$blob" > "$temp" || ! ssh-keygen -lf "$temp" > /dev/null 2>&1; then
+            problem "$file, line $number has a damaged key" 'A part of it is missing. Copy it again: ssh-copy-id does it right.'
+            continue
+        fi
+        total=$((total + 1))
+        type=${blob%% *}
+        good=''
+        case $type in ssh-rsa) case $accepted in *,ssh-rsa,* | *,rsa-sha2-*) good=yes ;; esac ;; *) case $accepted in *",$type,"*) good=yes ;; esac ;; esac
+        case $accepted in ,,,) good=yes ;; esac
+        if [ -n "$wanted" ] && [ "${blob##* }" = "$wanted" ]; then found="$file, line $number"; fi
+        if [ -z "$good" ] && { [ -z "$wanted" ] || [ "${blob##* }" = "$wanted" ]; }; then
+            problem "$file, line $number: sshd does not accept keys of the type $type any more" 'Fix: ssh-keygen -t ed25519 on your computer, and use the new key.'
+        fi
+        # Options stand before the key
+        case ${line%%"$blob"*} in
+            *from=*) note "line $number is only for some addresses: ${line%%"$blob"*}" ;;
+            *expiry-time=*) note "line $number has an end date: ${line%%"$blob"*}" ;;
+        esac
+    done < "$file"
+}
+
+temp=$(mktemp) || die 'cannot write a temporary file'
+trap 'rm -f "$temp"' EXIT
+missing=''
+if [ ! -d "$home" ]; then
+    problem "the home folder of $user does not exist: $home" "Fix: mkdir -p $(quoted "$home") && chown $uid:$gid $(quoted "$home")"
+fi
+files=$(get authorizedkeysfile)
+set -f
+for name in $files; do
+    [ "$name" != none ] || continue
+    path=$(printf %s "$name" | sed -e "s|%h|$home|g" -e "s|%u|$user|g" -e "s|%U|$uid|g" -e 's|%%|%|g')
+    case $path in /*) ;; *) path=$home/$path ;; esac
+    check_file "$path"
+done
+set +f
+command=$(get authorizedkeyscommand)
+case $command in '' | none) command='' ;; *) note "keys also come from a program: $command" 'Keys from there are not checked.' ;; esac
+
+if [ "$total" = 0 ]; then
+    if [ -n "$command" ]; then note "there is no key for $user in a file"
+    else
+        problem "there is no key for $user on this server" "sshd looks here:$missing" "Fix, on your own computer: ssh-copy-id $user@SERVER"
+    fi
+elif [ -z "$wanted" ]; then
+    ok "keys for $user: $total"
+elif [ -n "$found" ]; then
+    ok "your key is there: $found"
+else
+    problem 'your key is not one of them' "$total other keys are there. Is it the right .pub file, and the right user?" "Fix, on your own computer: ssh-copy-id -i KEY.pub $user@SERVER"
+fi
+
+if command -v getenforce > /dev/null && [ "$(getenforce)" = Enforcing ]; then
+    note 'SELinux is on. If all else is right, this repairs its labels:' "restorecon -Rv $(quoted "$home/.ssh")"
+fi
+
+echo
+if [ "$problems" = 0 ]; then
+    echo 'No problem found on this side. On your own computer, look which key is sent:'
+    echo "    ssh -v $user@SERVER 2>&1 | grep -E 'Offering|identity file|Authentications'"
+    exit 0
+fi
+echo "$problems found."
+exit 1

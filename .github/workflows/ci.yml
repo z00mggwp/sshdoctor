@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -e SC2015 sshdoctor tests/test.sh
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {image: 'debian:13', install: apt-get update && apt-get install -y openssh-server openssh-client}
+          - {image: 'ubuntu:22.04', install: apt-get update && apt-get install -y openssh-server openssh-client}
+          - {image: 'alpine:3', install: apk add openssh}
+          - {image: 'fedora:latest', install: dnf install -y openssh-server openssh-clients util-linux}
+          - {image: 'rockylinux:9', install: dnf install -y openssh-server openssh-clients util-linux}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          IMAGE: ${{ matrix.image }}
+          INSTALL: ${{ matrix.install }}
+        run: docker run --rm -v "$PWD:/s:ro" "$IMAGE" sh -c "{ $INSTALL; } > /dev/null 2>&1 && sh /s/tests/test.sh"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh release create "$GITHUB_REF_NAME" sshdoctor --title "$GITHUB_REF_NAME" --notes "See the README for how to use it."
+        env:
+          GH_TOKEN: ${{ github.token }}
