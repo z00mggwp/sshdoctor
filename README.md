@@ -1,3 +1,5 @@
+> **Note:** This project is no longer actively developed. The code and releases stay available.
+
 # sshdoctor
 
 [![CI](https://github.com/z00mggwp/sshdoctor/actions/workflows/ci.yml/badge.svg)](https://github.com/z00mggwp/sshdoctor/actions/workflows/ci.yml)
